@@ -21,20 +21,29 @@ export class AudioEngine {
     return this.buffer?.duration ?? 0;
   }
 
-  private getCtx(): AudioContext {
+  private getCtx(preferredSampleRate?: number): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext();
+      if (preferredSampleRate && preferredSampleRate > 0) {
+        try {
+          this.ctx = new AudioContext({ sampleRate: preferredSampleRate });
+        } catch {
+          this.ctx = new AudioContext();
+        }
+      } else {
+        this.ctx = new AudioContext();
+      }
     }
     return this.ctx;
   }
 
-  async load(arrayBuffer: ArrayBuffer): Promise<void> {
-    const ctx = this.getCtx();
+  async load(arrayBuffer: ArrayBuffer, preferredSampleRate?: number): Promise<AudioBuffer> {
+    const ctx = this.getCtx(preferredSampleRate);
     this.buffer = await ctx.decodeAudioData(arrayBuffer);
     this.regionStart = 0;
     this.regionEnd = null;
     this.startOffset = 0;
     this._state = 'stopped';
+    return this.buffer;
   }
 
   loadBuffer(audioBuffer: AudioBuffer): void {

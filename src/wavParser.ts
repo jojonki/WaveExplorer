@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import { WavMetadata } from './types';
 
 interface FmtChunk {
@@ -91,4 +92,82 @@ export function parseWav(buf: Buffer): WavMetadata {
     fileSizeBytes: buf.length,
     encoding: getEncodingString(fmt.audioFormat, fmt.bitsPerSample),
   };
+}
+
+/**
+ * Parse WAV metadata by reading only the RIFF/fmt/data chunk headers from disk,
+ * avoiding loading the entire audio file into Extension Host memory.
+ */
+export async function parseWavFile(filePath: string, fileSizeBytes: number): Promise<WavMetadata> {
+  if (fileSizeBytes < 44) {
+    throw new Error('File too small to be a valid WAV');
+  }
+
+  const fh = await fs.promises.open(filePath, 'r');
+  try {
+    const headerBuf = Buffer.alloc(12);
+    const { bytesRead } = await fh.read(headerBuf, 0, 12, 0);
+    if (bytesRead < 12) {
+      throw new Error('File too small to be a valid WAV');
+    }
+    if (headerBuf.toString('ascii', 0, 4) !== 'RIFF') {
+      throw new Error('Not a RIFF file');
+    }
+    if (headerBuf.toString('ascii', 8, 12) !== 'WAVE') {
+      throw new Error('Not a WAVE file');
+    }
+
+    let offset = 12;
+    let fmt: FmtChunk | null = null;
+    let dataSize = 0;
+    const chunkHeader = Buffer.alloc(8);
+
+    while (offset + 8 <= fileSizeBytes) {
+      const hdr = await fh.read(chunkHeader, 0, 8, offset);
+      if (hdr.bytesRead < 8) { break; }
+
+      const chunkId = chunkHeader.toString('ascii', 0, 4);
+      const chunkSize = chunkHeader.readUInt32LE(4);
+
+      if (chunkId === 'fmt ') {
+        const readLen = Math.min(chunkSize, 64);
+        const fmtBuf = Buffer.alloc(readLen);
+        const fmtRes = await fh.read(fmtBuf, 0, readLen, offset + 8);
+        if (fmtRes.bytesRead < 16) {
+          throw new Error('Truncated fmt chunk in WAV file');
+        }
+        fmt = parseFmtChunk(fmtBuf, 0, chunkSize);
+      } else if (chunkId === 'data') {
+        dataSize = chunkSize === 0xffffffff
+          ? fileSizeBytes - offset - 8
+          : chunkSize;
+        break;
+      }
+
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+
+    if (!fmt) {
+      throw new Error('No fmt chunk found in WAV file');
+    }
+    if (dataSize === 0 && fileSizeBytes > 44) {
+      dataSize = fileSizeBytes - 44;
+    }
+
+    const durationSeconds = fmt.byteRate > 0 ? dataSize / fmt.byteRate : 0;
+
+    return {
+      sampleRate: fmt.sampleRate,
+      numChannels: fmt.numChannels,
+      bitsPerSample: fmt.bitsPerSample,
+      audioFormat: fmt.audioFormat,
+      byteRate: fmt.byteRate,
+      blockAlign: fmt.blockAlign,
+      durationSeconds,
+      fileSizeBytes,
+      encoding: getEncodingString(fmt.audioFormat, fmt.bitsPerSample),
+    };
+  } finally {
+    await fh.close();
+  }
 }

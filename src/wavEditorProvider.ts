@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
-import { parseWav } from './wavParser';
+import { parseWav, parseWavFile } from './wavParser';
 import { getConfig } from './configProvider';
-import { ExtToWebviewMessage, WebviewToExtMessage } from './types';
+import { ExtToWebviewMessage, WavMetadata, WebviewToExtMessage } from './types';
 
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB per chunk
 
@@ -35,10 +35,12 @@ export class WavEditorProvider implements vscode.CustomReadonlyEditorProvider {
     webviewPanel: vscode.WebviewPanel,
     _token: vscode.CancellationToken
   ): Promise<void> {
+    const docDir = vscode.Uri.joinPath(document.uri, '..');
     webviewPanel.webview.options = {
       enableScripts: true,
       localResourceRoots: [
         vscode.Uri.joinPath(this.context.extensionUri, 'out'),
+        docDir,
       ],
     };
 
@@ -49,6 +51,8 @@ export class WavEditorProvider implements vscode.CustomReadonlyEditorProvider {
       async (msg: WebviewToExtMessage) => {
         if (msg.type === 'ready') {
           await this.sendAudioData(document.uri, webviewPanel.webview);
+        } else if (msg.type === 'request-audio-fallback') {
+          await this.sendAudioDataFallback(document.uri, webviewPanel.webview);
         } else if (msg.type === 'error') {
           vscode.window.showErrorMessage(`WaveExplorer: ${msg.message}`);
         } else if (msg.type === 'update-use-mel') {
@@ -84,23 +88,67 @@ export class WavEditorProvider implements vscode.CustomReadonlyEditorProvider {
     });
   }
 
+  private makeStubMetadata(ext: string, fileSizeBytes: number): WavMetadata {
+    return {
+      sampleRate: 0,
+      numChannels: 0,
+      bitsPerSample: 0,
+      audioFormat: 0,
+      byteRate: 0,
+      blockAlign: 0,
+      durationSeconds: 0,
+      fileSizeBytes,
+      encoding: ext.toUpperCase(),
+      container: ext,
+    };
+  }
+
   private async sendAudioData(uri: vscode.Uri, webview: vscode.Webview): Promise<void> {
+    const ext = uri.fsPath.split('.').pop()?.toLowerCase() ?? '';
+    let fileSizeBytes = 0;
+    try {
+      const stat = await vscode.workspace.fs.stat(uri);
+      fileSizeBytes = stat.size;
+    } catch (err) {
+      await webview.postMessage({ type: 'error', message: `Cannot stat file: ${err}` });
+      return;
+    }
+
+    let metadata: WavMetadata;
+    if (ext === 'wav' && uri.scheme === 'file') {
+      try {
+        metadata = await parseWavFile(uri.fsPath, fileSizeBytes);
+      } catch (err) {
+        await webview.postMessage({ type: 'error', message: `Cannot parse WAV: ${err}` });
+        return;
+      }
+    } else {
+      metadata = this.makeStubMetadata(ext, fileSizeBytes);
+    }
+
+    const config = getConfig(uri);
+    const audioUrl = webview.asWebviewUri(uri).toString();
+    const initMsg: ExtToWebviewMessage = {
+      type: 'init',
+      metadata,
+      audioUrl,
+      config,
+    };
+    await webview.postMessage(initMsg);
+  }
+
+  private async sendAudioDataFallback(uri: vscode.Uri, webview: vscode.Webview): Promise<void> {
     let fileData: Uint8Array;
     try {
       fileData = await vscode.workspace.fs.readFile(uri);
     } catch (err) {
-      const errMsg: ExtToWebviewMessage & { type: 'config-update' } = {
-        type: 'config-update',
-        config: getConfig(uri),
-      };
-      void errMsg;
       await webview.postMessage({ type: 'error', message: `Cannot read file: ${err}` });
       return;
     }
 
     const buf = Buffer.from(fileData);
     const ext = uri.fsPath.split('.').pop()?.toLowerCase() ?? '';
-    let metadata;
+    let metadata: WavMetadata;
     if (ext === 'wav') {
       try {
         metadata = parseWav(buf);
@@ -109,26 +157,13 @@ export class WavEditorProvider implements vscode.CustomReadonlyEditorProvider {
         return;
       }
     } else {
-      // For non-WAV formats, provide stub metadata; the webview will update it after decoding.
-      metadata = {
-        sampleRate: 0,
-        numChannels: 0,
-        bitsPerSample: 0,
-        audioFormat: 0,
-        byteRate: 0,
-        blockAlign: 0,
-        durationSeconds: 0,
-        fileSizeBytes: buf.length,
-        encoding: ext.toUpperCase(),
-        container: ext,
-      };
+      metadata = this.makeStubMetadata(ext, buf.length);
     }
 
     const config = getConfig(uri);
     const totalBytes = buf.length;
 
     if (totalBytes <= 50 * 1024 * 1024) {
-      // Small file: send in one message
       const initMsg: ExtToWebviewMessage = {
         type: 'init',
         metadata,
@@ -137,7 +172,6 @@ export class WavEditorProvider implements vscode.CustomReadonlyEditorProvider {
       };
       await webview.postMessage(initMsg);
     } else {
-      // Large file: send metadata first, then chunked audio
       const initMsg: ExtToWebviewMessage = {
         type: 'init',
         metadata,
@@ -150,7 +184,7 @@ export class WavEditorProvider implements vscode.CustomReadonlyEditorProvider {
       for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_SIZE_BYTES;
         const end = Math.min(start + CHUNK_SIZE_BYTES, totalBytes);
-        const chunk = buf.slice(start, end);
+        const chunk = buf.subarray(start, end);
         const chunkMsg: ExtToWebviewMessage = {
           type: 'audio-chunk',
           index: i,

@@ -42,12 +42,13 @@ export interface VisConfig {
 }
 
 export type ExtToWebviewMessage =
-  | { type: 'init'; metadata: WavMetadata; audioBase64: string; config: VisConfig }
+  | { type: 'init'; metadata: WavMetadata; audioUrl?: string; audioBase64?: string; config: VisConfig }
   | { type: 'config-update'; config: VisConfig }
   | { type: 'audio-chunk'; index: number; total: number; totalBytes: number; data: string };
 
 export type WebviewToExtMessage =
   | { type: 'ready' }
+  | { type: 'request-audio-fallback' }
   | { type: 'error'; message: string }
   | { type: 'update-use-mel'; value: boolean }
   | { type: 'update-colormap'; value: ColormapName };
@@ -61,6 +62,6 @@ export type WorkerInMessage = {
 };
 
 export type WorkerOutMessage =
-  | { type: 'result'; data: Float32Array; nFrames: number; nBins: number }
+  | { type: 'result'; data: Float32Array; nFrames: number; nBins: number; minVal: number; maxVal: number }
   | { type: 'progress'; percent: number };
 

@@ -1,5 +1,6 @@
-import { fft } from './fft';
-import { WindowType } from '../types-webview';
+import { RealFFT } from './fft';
+import { buildSparseMelFilterbank } from './melFilterbank';
+import { MelConfig, WindowType } from '../types-webview';
 
 export function makeWindow(type: WindowType, n: number): Float32Array {
   const w = new Float32Array(n);
@@ -25,40 +26,118 @@ export function makeWindow(type: WindowType, n: number): Float32Array {
   return w;
 }
 
+export interface SpectrogramResult {
+  data: Float32Array;
+  nFrames: number;
+  nBins: number;
+  minVal: number;
+  maxVal: number;
+}
+
+// Cap frame count so very long files stay fast, memory-safe, and within OffscreenCanvas max width.
+const MAX_MEL_FRAMES = 8192;
+const MAX_LINEAR_FRAMES = 4096;
+
 /**
- * Compute STFT magnitude spectra.
- * Returns a flat Float32Array of shape [nFrames * (nFFT/2+1)],
- * along with the number of frames.
+ * Fused streaming STFT + (optional) sparse Mel filterbank + log compression.
+ * Avoids allocating a giant intermediate [nFrames * nBins] STFT buffer and
+ * skips unnecessary sqrt() calls by computing power spectra directly.
  */
-export function stft(
+export function computeSpectrogram(
   samples: Float32Array,
-  nFFT: number,
-  hopLength: number,
-  window: Float32Array
-): { data: Float32Array; nFrames: number; nBins: number } {
-  const nBins = nFFT / 2 + 1;
-  const nFrames = Math.max(0, Math.floor((samples.length - nFFT) / hopLength) + 1);
+  config: MelConfig,
+  sampleRate: number,
+  useMel: boolean,
+  onProgress?: (percent: number) => void
+): SpectrogramResult {
+  const { nFFT, hopLength, nMels, fMin, windowType } = config;
+  const fMax = config.fMax ?? sampleRate / 2;
+  const nBins = (nFFT >> 1) + 1;
+  const outBins = useMel ? nMels : nBins;
 
-  const data = new Float32Array(nFrames * nBins);
-  const re = new Float32Array(nFFT);
-  const im = new Float32Array(nFFT);
+  if (samples.length < nFFT) {
+    return { data: new Float32Array(0), nFrames: 0, nBins: outBins, minVal: 0, maxVal: 0 };
+  }
 
-  for (let frame = 0; frame < nFrames; frame++) {
-    const start = frame * hopLength;
-    re.fill(0);
-    im.fill(0);
+  const maxFrames = useMel ? MAX_MEL_FRAMES : MAX_LINEAR_FRAMES;
+  const rawFrames = Math.floor((samples.length - nFFT) / hopLength) + 1;
+  const effectiveHop = rawFrames > maxFrames
+    ? Math.ceil((samples.length - nFFT) / maxFrames)
+    : hopLength;
+  const nFrames = Math.floor((samples.length - nFFT) / effectiveHop) + 1;
 
-    for (let k = 0; k < nFFT; k++) {
-      re[k] = (samples[start + k] ?? 0) * window[k];
+  const win = makeWindow(windowType, nFFT);
+  const realFft = new RealFFT(nFFT);
+  const powerBuf = new Float32Array(nBins);
+  const data = new Float32Array(nFrames * outBins);
+
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+
+  const sparseFb = useMel
+    ? buildSparseMelFilterbank(nMels, nFFT, sampleRate, fMin, fMax)
+    : null;
+
+  const progressCheckInterval = 128;
+  let lastProgressTime = typeof performance !== 'undefined' ? performance.now() : 0;
+
+  if (sparseFb) {
+    const { bandStart, bandLen, weightOffsets, weights } = sparseFb;
+
+    for (let frame = 0; frame < nFrames; frame++) {
+      realFft.computePowerSpectrum(samples, frame * effectiveHop, win, powerBuf);
+
+      const outOffset = frame * nMels;
+      for (let m = 0; m < nMels; m++) {
+        const len = bandLen[m];
+        let energy = 0;
+        if (len > 0) {
+          const start = bandStart[m];
+          const wOff = weightOffsets[m];
+          for (let j = 0; j < len; j++) {
+            energy += powerBuf[start + j] * weights[wOff + j];
+          }
+        }
+        const val = Math.log(energy + 1e-9);
+        data[outOffset + m] = val;
+        if (val < minVal) { minVal = val; }
+        if (val > maxVal) { maxVal = val; }
+      }
+
+      if (onProgress && (frame & (progressCheckInterval - 1)) === progressCheckInterval - 1) {
+        const now = typeof performance !== 'undefined' ? performance.now() : 0;
+        if (now - lastProgressTime >= 60) {
+          lastProgressTime = now;
+          onProgress(Math.min(99, Math.round(((frame + 1) / nFrames) * 100)));
+        }
+      }
     }
+  } else {
+    for (let frame = 0; frame < nFrames; frame++) {
+      realFft.computePowerSpectrum(samples, frame * effectiveHop, win, powerBuf);
 
-    fft(re, im);
+      const outOffset = frame * nBins;
+      for (let k = 0; k < nBins; k++) {
+        const val = Math.log(powerBuf[k] + 1e-9);
+        data[outOffset + k] = val;
+        if (val < minVal) { minVal = val; }
+        if (val > maxVal) { maxVal = val; }
+      }
 
-    const frameOffset = frame * nBins;
-    for (let k = 0; k < nBins; k++) {
-      data[frameOffset + k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]);
+      if (onProgress && (frame & (progressCheckInterval - 1)) === progressCheckInterval - 1) {
+        const now = typeof performance !== 'undefined' ? performance.now() : 0;
+        if (now - lastProgressTime >= 60) {
+          lastProgressTime = now;
+          onProgress(Math.min(99, Math.round(((frame + 1) / nFrames) * 100)));
+        }
+      }
     }
   }
 
-  return { data, nFrames, nBins };
+  if (nFrames === 0) {
+    minVal = 0;
+    maxVal = 0;
+  }
+
+  return { data, nFrames, nBins: outBins, minVal, maxVal };
 }

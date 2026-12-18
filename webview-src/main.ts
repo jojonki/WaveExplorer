@@ -16,6 +16,7 @@ const engine = new AudioEngine();
 let config: VisConfig | null = null;
 let metadata: WavMetadata | null = null;
 let samples: Float32Array | null = null;
+let decodedSampleRate = 0;
 
 // ---- View (zoom) state ----
 let viewStart = 0;
@@ -99,10 +100,26 @@ function updateZoomStatus(): void {
 let spectroData: Float32Array | null = null;
 let spectroNFrames = 0;
 let spectroNBins = 0; // nMels when useMel=true, nFFT/2+1 when useMel=false
+let spectroMinVal: number | undefined = undefined;
+let spectroMaxVal: number | undefined = undefined;
 
-// Worker state
+// Worker state & cached worker script blob
 let melWorker: Worker | null = null;
 let melWorkerReject: ((e: Error) => void) | null = null;
+let workerBlobPromise: Promise<Blob> | null = null;
+
+function getWorkerBlob(): Promise<Blob> {
+  if (!workerBlobPromise) {
+    workerBlobPromise = fetch(window.WORKER_URL).then((res) => {
+      if (!res.ok) { throw new Error(`HTTP ${res.status}`); }
+      return res.blob();
+    });
+  }
+  return workerBlobPromise;
+}
+
+// Start prefetching worker script immediately in parallel with audio loading
+void getWorkerBlob().catch(() => { workerBlobPromise = null; });
 
 // Chunked audio assembly
 let chunkAccumulator: Uint8Array | null = null;
@@ -278,10 +295,16 @@ function resizeCanvases(): void {
     waveformEl.height = H;
     drawWaveform();
   }
+  const sW = Math.round(spectroEl.clientWidth * dpr);
+  const sH = Math.round(spectroEl.clientHeight * dpr);
+  if (sW > 0 && (spectroEl.width !== sW || spectroEl.height !== sH)) {
+    drawSpectrogram();
+  }
 }
 
 const resizeObserver = new ResizeObserver(resizeCanvases);
 resizeObserver.observe(waveformEl);
+resizeObserver.observe(spectroEl);
 
 // ---- Drawing ----
 function drawWaveform(): void {
@@ -300,7 +323,8 @@ function drawWaveform(): void {
 
 function drawSpectrogram(): void {
   if (!spectroData || !config || !metadata) { return; }
-  const fMax = config.mel.fMax ?? metadata.sampleRate / 2;
+  const sr = decodedSampleRate || metadata.sampleRate;
+  const fMax = config.mel.fMax ?? sr / 2;
   renderSpectrogram(
     spectroEl, spectroData, spectroNFrames, spectroNBins,
     config.spectrogram.colormap,
@@ -311,7 +335,9 @@ function drawSpectrogram(): void {
     currentRegion,
     engine.state === 'stopped' ? null : engine.getCurrentTime(),
     viewStart,
-    viewEnd || metadata.durationSeconds
+    viewEnd || metadata.durationSeconds,
+    spectroMinVal,
+    spectroMaxVal
   );
 }
 
@@ -365,12 +391,12 @@ async function computeSpectro(mel: MelConfig, sr: number, useMel: boolean): Prom
   setStatus(useMel ? 'Computing mel spectrogram...' : 'Computing spectrogram...');
 
   try {
-    const res = await fetch(window.WORKER_URL);
-    const blob = await res.blob();
+    const blob = await getWorkerBlob();
     const blobUrl = URL.createObjectURL(blob);
     melWorker = new Worker(blobUrl);
     URL.revokeObjectURL(blobUrl);
   } catch (err) {
+    workerBlobPromise = null;
     const msg = `Worker creation failed: ${err}`;
     console.error('[vis-audio]', msg, 'WORKER_URL=', window.WORKER_URL);
     setStatus(msg);
@@ -390,8 +416,11 @@ async function computeSpectro(mel: MelConfig, sr: number, useMel: boolean): Prom
         spectroData = msg.data;
         spectroNFrames = msg.nFrames;
         spectroNBins = msg.nBins;
+        spectroMinVal = msg.minVal;
+        spectroMaxVal = msg.maxVal;
         drawSpectrogram();
         setStatus('');
+        worker.terminate();
         melWorker = null;
         melWorkerReject = null;
         resolve();
@@ -419,23 +448,18 @@ async function computeSpectro(mel: MelConfig, sr: number, useMel: boolean): Prom
 }
 
 // ---- Audio loading ----
-async function loadAudio(base64: string): Promise<void> {
+async function loadAudioBuffer(arrayBuffer: ArrayBuffer): Promise<boolean> {
   setStatus('Decoding audio...');
   try {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const ctx = new AudioContext();
-    const buf = await ctx.decodeAudioData(bytes.buffer);
-    samples = new Float32Array(buf.getChannelData(0));
-    await ctx.close();
+    const preferredSr = metadata && metadata.sampleRate > 0 ? metadata.sampleRate : undefined;
+    const buf = await engine.load(arrayBuffer, preferredSr);
+    samples = buf.getChannelData(0);
+    decodedSampleRate = buf.sampleRate;
 
     // Update metadata with values from the decoded AudioBuffer (needed for non-WAV formats).
     if (metadata) {
-      metadata.sampleRate = buf.sampleRate;
-      metadata.numChannels = buf.numberOfChannels;
+      if (metadata.sampleRate === 0) { metadata.sampleRate = buf.sampleRate; }
+      if (metadata.numChannels === 0) { metadata.numChannels = buf.numberOfChannels; }
       metadata.durationSeconds = buf.duration;
       if (buf.duration > 0) {
         metadata.bitrate = Math.round((metadata.fileSizeBytes * 8) / (buf.duration * 1000));
@@ -443,15 +467,40 @@ async function loadAudio(base64: string): Promise<void> {
       renderMetadata(metaEl, metadata);
     }
 
-    engine.loadBuffer(buf);
     initView();
     updateZoomStatus();
 
     resizeCanvases();
     drawWaveform();
     setStatus('');
+    return true;
   } catch (err) {
     setStatus(`Error decoding audio: ${err}`);
+    return false;
+  }
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+async function loadAudioFromUrl(url: string): Promise<boolean> {
+  setStatus('Loading audio...');
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const arrayBuffer = await res.arrayBuffer();
+    return await loadAudioBuffer(arrayBuffer);
+  } catch (err) {
+    console.warn('[vis-audio] Direct fetch failed, requesting fallback:', err);
+    return false;
   }
 }
 
@@ -469,10 +518,18 @@ window.addEventListener('message', async (event: MessageEvent<ExtToWebviewMessag
     syncColormapSelect(config.spectrogram.colormap);
     renderMetadata(metaEl, metadata);
 
-    if (msg.audioBase64) {
-      await loadAudio(msg.audioBase64);
-      if (config && metadata) {
-        void computeSpectro(config.mel, metadata.sampleRate, config.spectrogram.useMel);
+    if (msg.audioUrl) {
+      const ok = await loadAudioFromUrl(msg.audioUrl);
+      if (ok && config && metadata) {
+        void computeSpectro(config.mel, decodedSampleRate || metadata.sampleRate, config.spectrogram.useMel);
+      } else if (!ok) {
+        setStatus('Receiving audio data...');
+        vscode.postMessage({ type: 'request-audio-fallback' });
+      }
+    } else if (msg.audioBase64) {
+      const ok = await loadAudioBuffer(base64ToArrayBuffer(msg.audioBase64));
+      if (ok && config && metadata) {
+        void computeSpectro(config.mel, decodedSampleRate || metadata.sampleRate, config.spectrogram.useMel);
       }
     } else {
       spectroWrap.style.display = 'none';
@@ -480,7 +537,7 @@ window.addEventListener('message', async (event: MessageEvent<ExtToWebviewMessag
     }
   } else if (msg.type === 'audio-chunk') {
     if (chunkAccumulator === null || chunksTotal !== msg.total) {
-chunksTotal = msg.total;
+      chunksTotal = msg.total;
       chunksReceived = 0;
       chunkAccumulator = new Uint8Array(msg.totalBytes);
     }
@@ -493,11 +550,11 @@ chunksTotal = msg.total;
     setStatus(`Receiving audio... ${chunksReceived}/${chunksTotal}`);
 
     if (chunksReceived === chunksTotal) {
-      const b64 = uint8ToBase64(chunkAccumulator!);
+      const buf = chunkAccumulator!.buffer as ArrayBuffer;
       chunkAccumulator = null;
-      await loadAudio(b64);
-      if (config && metadata) {
-        void computeSpectro(config.mel, metadata.sampleRate, config.spectrogram.useMel);
+      const ok = await loadAudioBuffer(buf);
+      if (ok && config && metadata) {
+        void computeSpectro(config.mel, decodedSampleRate || metadata.sampleRate, config.spectrogram.useMel);
       }
     }
   } else if (msg.type === 'config-update') {
@@ -521,7 +578,7 @@ chunksTotal = msg.total;
         oldConfig.mel.windowType !== config.mel.windowType;
 
       if (spectroChanged) {
-        void computeSpectro(config.mel, metadata.sampleRate, config.spectrogram.useMel);
+        void computeSpectro(config.mel, decodedSampleRate || metadata.sampleRate, config.spectrogram.useMel);
       } else {
         drawSpectrogram();
       }
@@ -548,7 +605,7 @@ function switchMode(newUseMel: boolean): void {
   updateSpectroLabel(newUseMel);
   vscode.postMessage({ type: 'update-use-mel', value: newUseMel });
   if (samples && metadata) {
-    void computeSpectro(config.mel, metadata.sampleRate, newUseMel);
+    void computeSpectro(config.mel, decodedSampleRate || metadata.sampleRate, newUseMel);
   }
 }
 
@@ -566,15 +623,6 @@ colormapSelect.addEventListener('change', () => {
 function setStatus(msg: string): void {
   statusEl.textContent = msg;
   statusEl.style.display = msg ? '' : 'none';
-}
-
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 8192;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
 }
 
 function buildLayout(): string {

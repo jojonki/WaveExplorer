@@ -10,9 +10,110 @@ function hzToMel(hz: number): number {
   return 2595 * Math.log10(1 + hz / 700);
 }
 
+// Pre-packed 32-bit ABGR (little-endian) colormap LUTs for single-write ImageData fill
+const packedLutCache = new Map<ColormapName, Uint32Array>();
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44;
+
+function getPackedLut(colormap: ColormapName): Uint32Array {
+  let lut32 = packedLutCache.get(colormap);
+  if (!lut32) {
+    const lut = COLORMAPS[colormap];
+    lut32 = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      const [r, g, b] = lut[i];
+      lut32[i] = IS_LITTLE_ENDIAN
+        ? (255 << 24) | (b << 16) | (g << 8) | r
+        : (r << 24) | (g << 16) | (b << 8) | 255;
+    }
+    packedLutCache.set(colormap, lut32);
+  }
+  return lut32;
+}
+
+// Cache the colorized spectrogram bitmap (rebuilt ONLY when spectroData or colormap changes)
+interface ColorizedCache {
+  spectroData: Float32Array;
+  colormap: ColormapName;
+  nFrames: number;
+  nFreqBins: number;
+  canvas: OffscreenCanvas;
+}
+
+let colorizedCache: ColorizedCache | null = null;
+
+function getColorizedSpectrogram(
+  spectroData: Float32Array,
+  nFrames: number,
+  nFreqBins: number,
+  colormap: ColormapName,
+  precomputedMin?: number,
+  precomputedMax?: number
+): OffscreenCanvas {
+  if (
+    colorizedCache &&
+    colorizedCache.spectroData === spectroData &&
+    colorizedCache.colormap === colormap &&
+    colorizedCache.nFrames === nFrames &&
+    colorizedCache.nFreqBins === nFreqBins
+  ) {
+    return colorizedCache.canvas;
+  }
+
+  let globalMin = precomputedMin ?? Infinity;
+  let globalMax = precomputedMax ?? -Infinity;
+  if (precomputedMin === undefined || precomputedMax === undefined) {
+    for (let i = 0; i < spectroData.length; i++) {
+      const v = spectroData[i];
+      if (v < globalMin) { globalMin = v; }
+      if (v > globalMax) { globalMax = v; }
+    }
+  }
+  const invRange = 255 / (globalMax - globalMin || 1);
+  const lut32 = getPackedLut(colormap);
+
+  const offscreen = new OffscreenCanvas(nFrames, nFreqBins);
+  const offCtx = offscreen.getContext('2d')!;
+  const imageData = offCtx.createImageData(nFrames, nFreqBins);
+  const pixels32 = new Uint32Array(imageData.data.buffer);
+
+  // Write row-major (m outer, t inner) for cache-friendly writes into pixels32
+  for (let m = 0; m < nFreqBins; m++) {
+    const rowOffset = (nFreqBins - 1 - m) * nFrames;
+    for (let t = 0; t < nFrames; t++) {
+      const value = spectroData[t * nFreqBins + m];
+      let idx = ((value - globalMin) * invRange) | 0;
+      if (idx < 0) { idx = 0; }
+      else if (idx > 255) { idx = 255; }
+      pixels32[rowOffset + t] = lut32[idx];
+    }
+  }
+
+  offCtx.putImageData(imageData, 0, 0);
+  colorizedCache = { spectroData, colormap, nFrames, nFreqBins, canvas: offscreen };
+  return offscreen;
+}
+
+// Cache the static viewport rendering (background + scaled spectrogram + axes)
+// so 60fps playhead animation and region selection drags only blit + draw overlays.
+interface ViewCache {
+  canvas: OffscreenCanvas;
+  colorCanvas: OffscreenCanvas;
+  W: number;
+  H: number;
+  dpr: number;
+  vs: number;
+  ve: number;
+  duration: number;
+  fMin: number;
+  fMax: number;
+  useMel: boolean;
+}
+
+let viewCache: ViewCache | null = null;
+
 /**
  * Render a mel spectrogram with axis labels.
- * melData: flat Float32Array [nFrames * nMels], log-mel energy values.
+ * spectroData: flat Float32Array [nFrames * nFreqBins], log energy values.
  */
 export interface SpectroRegion {
   startS: number;
@@ -32,7 +133,9 @@ export function renderSpectrogram(
   region: SpectroRegion | null = null,
   playheadS: number | null = null,
   viewStart = 0,
-  viewEnd?: number
+  viewEnd?: number,
+  precomputedMin?: number,
+  precomputedMax?: number
 ): void {
   if (nFrames === 0 || nFreqBins === 0) { return; }
 
@@ -43,14 +146,15 @@ export function renderSpectrogram(
 
   const dpr = window.devicePixelRatio || 1;
 
-  // Set canvas pixel size to CSS display size × dpr
+  // Set canvas pixel size only when it actually changes
   const cssW = canvas.clientWidth || 600;
   const cssH = canvas.clientHeight || 220;
-  canvas.width = Math.round(cssW * dpr);
-  canvas.height = Math.round(cssH * dpr);
-
-  const W = canvas.width;
-  const H = canvas.height;
+  const W = Math.round(cssW * dpr);
+  const H = Math.round(cssH * dpr);
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
 
   const ctx = canvas.getContext('2d');
   if (!ctx) { return; }
@@ -60,131 +164,137 @@ export function renderSpectrogram(
   const drawW = W - x0 - R * dpr;
   const drawH = H - y0 - B * dpr;
 
-  ctx.fillStyle = '#1e1e1e';
-  ctx.fillRect(0, 0, W, H);
-
-  if (drawW <= 0 || drawH <= 0) { return; }
-
-  // ---- Render spectrogram into offscreen ImageData ----
-  let globalMin = Infinity;
-  let globalMax = -Infinity;
-  for (let i = 0; i < spectroData.length; i++) {
-    const v = spectroData[i];
-    if (v < globalMin) { globalMin = v; }
-    if (v > globalMax) { globalMax = v; }
+  if (drawW <= 0 || drawH <= 0) {
+    ctx.fillStyle = '#1e1e1e';
+    ctx.fillRect(0, 0, W, H);
+    return;
   }
-  const range = globalMax - globalMin || 1;
-  const lut = COLORMAPS[colormap];
 
-  // Draw into an offscreen canvas at nFrames×nFreqBins, then scale to drawW×drawH
-  const offscreen = new OffscreenCanvas(nFrames, nFreqBins);
-  const offCtx = offscreen.getContext('2d')!;
-  const imageData = offCtx.createImageData(nFrames, nFreqBins);
-  const pixels = imageData.data;
+  const colorCanvas = getColorizedSpectrogram(
+    spectroData, nFrames, nFreqBins, colormap, precomputedMin, precomputedMax
+  );
 
-  for (let t = 0; t < nFrames; t++) {
-    for (let m = 0; m < nFreqBins; m++) {
-      const value = spectroData[t * nFreqBins + m];
-      const norm = (value - globalMin) / range;
-      const idx = Math.max(0, Math.min(255, Math.floor(norm * 255)));
-      const [r, g, b] = lut[idx];
-      const row = nFreqBins - 1 - m; // low freq at bottom
-      const pixelIdx = (row * nFrames + t) * 4;
-      pixels[pixelIdx]     = r;
-      pixels[pixelIdx + 1] = g;
-      pixels[pixelIdx + 2] = b;
-      pixels[pixelIdx + 3] = 255;
+  // Reuse or render static viewport cache
+  let staticCanvas: OffscreenCanvas;
+  if (
+    viewCache &&
+    viewCache.colorCanvas === colorCanvas &&
+    viewCache.W === W &&
+    viewCache.H === H &&
+    viewCache.dpr === dpr &&
+    viewCache.vs === vs &&
+    viewCache.ve === ve &&
+    viewCache.duration === duration &&
+    viewCache.fMin === fMin &&
+    viewCache.fMax === fMax &&
+    viewCache.useMel === useMel
+  ) {
+    staticCanvas = viewCache.canvas;
+  } else {
+    staticCanvas = viewCache && viewCache.W === W && viewCache.H === H
+      ? viewCache.canvas
+      : new OffscreenCanvas(W, H);
+    const sCtx = staticCanvas.getContext('2d')!;
+
+    sCtx.fillStyle = '#1e1e1e';
+    sCtx.fillRect(0, 0, W, H);
+
+    // Scale-draw cached colorized spectrogram (crop to view range)
+    const srcX = (vs / duration) * nFrames;
+    const srcW = Math.max(1, (viewSpan / duration) * nFrames);
+    sCtx.imageSmoothingEnabled = false;
+    sCtx.drawImage(colorCanvas, srcX, 0, srcW, nFreqBins, x0, y0, drawW, drawH);
+
+    // ---- Y-axis (frequency in Hz) ----
+    const melMin = hzToMel(fMin === 0 ? 20 : fMin);
+    const melMax = hzToMel(fMax);
+
+    const freqToYPos = (hz: number): number =>
+      useMel
+        ? (hzToMel(hz) - melMin) / (melMax - melMin)
+        : (hz - fMin) / (fMax - fMin);
+
+    const { labeled: freqLabeled, unlabeled: freqMinor } = niceFreqTicks(
+      fMin, fMax, melMin, melMax, drawH, dpr, useMel
+    );
+
+    sCtx.font = `${10 * dpr}px monospace`;
+    sCtx.textAlign = 'right';
+    sCtx.textBaseline = 'middle';
+
+    // Minor grid lines (no label)
+    for (const hz of freqMinor) {
+      const y = y0 + (1 - freqToYPos(hz)) * drawH;
+      sCtx.strokeStyle = 'rgba(255,255,255,0.06)';
+      sCtx.lineWidth = dpr;
+      sCtx.setLineDash([2 * dpr, 4 * dpr]);
+      sCtx.beginPath();
+      sCtx.moveTo(x0, y);
+      sCtx.lineTo(x0 + drawW, y);
+      sCtx.stroke();
+      sCtx.setLineDash([]);
     }
-  }
-  offCtx.putImageData(imageData, 0, 0);
 
-  // Scale-draw onto main canvas (crop to view range)
-  const srcX = (vs / duration) * nFrames;
-  const srcW = Math.max(1, (viewSpan / duration) * nFrames);
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(offscreen, srcX, 0, srcW, nFreqBins, x0, y0, drawW, drawH);
-
-  // ---- Y-axis (frequency in Hz) ----
-  const melMin = hzToMel(fMin === 0 ? 20 : fMin);
-  const melMax = hzToMel(fMax);
-
-  function freqToYPos(hz: number): number {
-    if (useMel) {
-      return (hzToMel(hz) - melMin) / (melMax - melMin);
-    } else {
-      return (hz - fMin) / (fMax - fMin);
+    // Major grid lines (with label)
+    for (const hz of freqLabeled) {
+      const y = y0 + (1 - freqToYPos(hz)) * drawH;
+      sCtx.strokeStyle = 'rgba(255,255,255,0.14)';
+      sCtx.lineWidth = dpr;
+      sCtx.beginPath();
+      sCtx.moveTo(x0, y);
+      sCtx.lineTo(x0 + drawW, y);
+      sCtx.stroke();
+      sCtx.fillStyle = '#888';
+      sCtx.fillText(formatHz(hz), (L - 4) * dpr, y);
     }
+
+    // ---- X-axis (time) ----
+    const { major: timeMajor, minor: timeMinor } = niceTimeTicks(vs, ve);
+    sCtx.textAlign = 'center';
+    sCtx.textBaseline = 'top';
+
+    for (const t of timeMinor) {
+      const x = x0 + ((t - vs) / viewSpan) * drawW;
+      sCtx.strokeStyle = 'rgba(255,255,255,0.06)';
+      sCtx.lineWidth = dpr;
+      sCtx.setLineDash([2 * dpr, 4 * dpr]);
+      sCtx.beginPath();
+      sCtx.moveTo(x, y0);
+      sCtx.lineTo(x, y0 + drawH);
+      sCtx.stroke();
+      sCtx.setLineDash([]);
+    }
+
+    for (const t of timeMajor) {
+      const x = x0 + ((t - vs) / viewSpan) * drawW;
+      sCtx.strokeStyle = 'rgba(255,255,255,0.14)';
+      sCtx.lineWidth = dpr;
+      sCtx.beginPath();
+      sCtx.moveTo(x, y0);
+      sCtx.lineTo(x, y0 + drawH);
+      sCtx.stroke();
+      sCtx.fillStyle = '#888';
+      sCtx.fillText(formatTime(t), x, y0 + drawH + 3 * dpr);
+    }
+
+    // Axis border
+    sCtx.strokeStyle = '#444';
+    sCtx.lineWidth = dpr;
+    sCtx.beginPath();
+    sCtx.moveTo(x0, y0);
+    sCtx.lineTo(x0, y0 + drawH);
+    sCtx.lineTo(x0 + drawW, y0 + drawH);
+    sCtx.stroke();
+
+    viewCache = {
+      canvas: staticCanvas,
+      colorCanvas,
+      W, H, dpr, vs, ve, duration, fMin, fMax, useMel,
+    };
   }
 
-  const { labeled: freqLabeled, unlabeled: freqMinor } = niceFreqTicks(fMin, fMax, melMin, melMax, drawH, dpr, useMel);
-
-  ctx.font = `${10 * dpr}px monospace`;
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'middle';
-
-  // Minor grid lines (no label)
-  for (const hz of freqMinor) {
-    const y = y0 + (1 - freqToYPos(hz)) * drawH;
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = dpr;
-    ctx.setLineDash([2 * dpr, 4 * dpr]);
-    ctx.beginPath();
-    ctx.moveTo(x0, y);
-    ctx.lineTo(x0 + drawW, y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }
-
-  // Major grid lines (with label)
-  for (const hz of freqLabeled) {
-    const y = y0 + (1 - freqToYPos(hz)) * drawH;
-    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-    ctx.lineWidth = dpr;
-    ctx.beginPath();
-    ctx.moveTo(x0, y);
-    ctx.lineTo(x0 + drawW, y);
-    ctx.stroke();
-    ctx.fillStyle = '#888';
-    ctx.fillText(formatHz(hz), (L - 4) * dpr, y);
-  }
-
-  // ---- X-axis (time) ----
-  const { major: timeMajor, minor: timeMinor } = niceTimeTicks(vs, ve);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-
-  for (const t of timeMinor) {
-    const x = x0 + ((t - vs) / viewSpan) * drawW;
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = dpr;
-    ctx.setLineDash([2 * dpr, 4 * dpr]);
-    ctx.beginPath();
-    ctx.moveTo(x, y0);
-    ctx.lineTo(x, y0 + drawH);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }
-
-  for (const t of timeMajor) {
-    const x = x0 + ((t - vs) / viewSpan) * drawW;
-    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-    ctx.lineWidth = dpr;
-    ctx.beginPath();
-    ctx.moveTo(x, y0);
-    ctx.lineTo(x, y0 + drawH);
-    ctx.stroke();
-    ctx.fillStyle = '#888';
-    ctx.fillText(formatTime(t), x, y0 + drawH + 3 * dpr);
-  }
-
-  // Axis border
-  ctx.strokeStyle = '#444';
-  ctx.lineWidth = dpr;
-  ctx.beginPath();
-  ctx.moveTo(x0, y0);
-  ctx.lineTo(x0, y0 + drawH);
-  ctx.lineTo(x0 + drawW, y0 + drawH);
-  ctx.stroke();
+  // Blit cached static spectrogram + axes
+  ctx.drawImage(staticCanvas, 0, 0);
 
   // Region overlay
   if (region) {
@@ -228,7 +338,6 @@ function niceFreqTicks(
   drawH: number, dpr: number,
   useMel: boolean
 ): { labeled: number[]; unlabeled: number[] } {
-  // Candidate ticks at perceptually meaningful Hz values
   const allCandidates = [
     20, 30, 50, 70, 100, 150, 200, 300, 500, 700,
     1000, 1500, 2000, 3000, 4000, 6000, 8000, 10000, 12000, 16000, 20000
@@ -237,12 +346,10 @@ function niceFreqTicks(
 
   const inRange = allCandidates.filter(f => f > Math.max(fMin, 0) && f < fMax);
 
-  // Filter labeled ticks to avoid pixel overlap (min 14px apart)
   const minPxGap = 14 * dpr;
   const labeled: number[] = [];
   let lastY = -Infinity;
 
-  // Process from top (high freq) to bottom (low freq) to prioritize high-freq labels
   const inRangeLabeled = inRange.filter(f => labeledSet.has(f)).reverse();
   for (const hz of inRangeLabeled) {
     const pos = useMel
